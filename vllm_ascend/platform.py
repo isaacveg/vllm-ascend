@@ -973,11 +973,11 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
 
     use_v2_model_runner = bool(getattr(vllm_config, "use_v2_model_runner", False))
     if use_v2_model_runner:
-        supported_eplb_fields = {"load_collection_phase", "stair_config"}
+        supported_eplb_fields = {"load_collection_phase", "stair_config", "ta_elb_config"}
         unsupported_eplb_fields = sorted(set(eplb_config) - supported_eplb_fields)
         if unsupported_eplb_fields:
             raise ValueError(
-                "Model Runner V2 only accepts 'load_collection_phase' and 'stair_config' in "
+                "Model Runner V2 only accepts 'load_collection_phase', 'stair_config', and 'ta_elb_config' in "
                 "additional_config.eplb_config; unsupported fields: "
                 f"{', '.join(unsupported_eplb_fields)}."
             )
@@ -991,6 +991,12 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
         load_collection_phase = eplb_config.get("load_collection_phase", "all")
         if load_collection_phase != "all" and not vllm_config.parallel_config.enable_eplb:
             raise ValueError("additional_config.eplb_config.load_collection_phase requires --enable-eplb.")
+        if "ta_elb_config" in eplb_config:
+            ta_elb_config = eplb_config["ta_elb_config"]
+            if not isinstance(ta_elb_config, dict):
+                raise TypeError("additional_config.eplb_config.ta_elb_config must be a dictionary.")
+            if ta_elb_config.get("enabled", False) and not vllm_config.parallel_config.enable_eplb:
+                raise ValueError("additional_config.eplb_config.ta_elb_config requires --enable-eplb.")
         if vllm_config.parallel_config.enable_eplb:
             upstream_eplb_config = vllm_config.parallel_config.eplb_config
             if upstream_eplb_config.communicator not in (None, "torch_gloo", "hixl"):
@@ -1008,9 +1014,9 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
                 upstream_eplb_config.use_async = True
             if vllm_config.parallel_config.enable_elastic_ep:
                 raise ValueError("Async EPLB is not supported with elastic EP on Ascend.")
-    elif {"load_collection_phase", "stair_config"} & eplb_config.keys():
+    elif {"load_collection_phase", "stair_config", "ta_elb_config"} & eplb_config.keys():
         raise ValueError(
-            "stair_config and load_collection_phase are only supported by Model Runner V2; "
+            "stair_config, load_collection_phase, and ta_elb_config are only supported by Model Runner V2; "
             "use eplb_heat_collection_stage with Model Runner V1."
         )
     elif vllm_config.parallel_config.enable_eplb:

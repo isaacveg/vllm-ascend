@@ -22,8 +22,14 @@ from vllm.distributed.eplb.policy import AbstractEplbPolicy
 from vllm.distributed.parallel_state import in_the_same_node_as
 from vllm.logger import logger
 
+from vllm_ascend.ascend_config import TaElbConfig
 from vllm_ascend.distributed.eplb.eplb_communicator import AscendHixlEplbCommunicator, _HixlSession
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
+from vllm_ascend.distributed.eplb.policy.ta_elb import (
+    TaDefaultEplbPolicy,
+    build_ta_expert_replica_routing_table,
+    resolve_topology_hierarchy,
+)
 from vllm_ascend.ops.fused_moe import eplb as _eplb_ops
 
 ASYNC_EPLB_CYCLE_COMMITTED_LOG = "Ascend async EPLB cycle committed"
@@ -36,14 +42,19 @@ EXPERT_MAPPING_EP_SIZE: ContextVar[int] = ContextVar("vllm_ascend_expert_mapping
 def _configured_upstream_policy(name: str, policy: AbstractEplbPolicy | None) -> Iterator[None]:
     """Expose an Ascend policy only while upstream initializes its state."""
     policies: dict[str, Any] = _eplb_state.EPLB_POLICIES
-    if policy is None or name in policies:
+    if policy is None or policies.get(name) is policy:
         yield
         return
+    had_previous = name in policies
+    previous = policies.get(name)
     policies[name] = policy
     try:
         yield
     finally:
-        policies.pop(name)
+        if had_previous:
+            policies[name] = previous
+        else:
+            policies.pop(name)
 
 
 def _upstream_from_mapping_accepts_valid_expert_count() -> bool:
@@ -57,6 +68,8 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
     def __init__(self) -> None:
         super().__init__()
         self.expert_replica_routing_table: torch.Tensor | None = None
+        self.shared_expert_replica_routing_table: torch.Tensor | None = None
+        self._ta_routing_topology: tuple[np.ndarray, np.ndarray | None] | None = None
         self.local_expert_start = 0
         self.local_expert_count = 0
 
@@ -96,11 +109,73 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
         self._set_local_expert_range(expert_load_view)
         self.refresh_expert_replica_routing_table()
 
-    def refresh_expert_replica_routing_table(self) -> None:
+    def configure_ta_routing(self, ta_node_ids: np.ndarray, ta_subnode_ids: np.ndarray | None = None) -> None:
+        self._ta_routing_topology = ta_node_ids, ta_subnode_ids
+
+    def build_ta_routing_tables(
+        self,
+        logical_to_physical_map: torch.Tensor,
+        logical_replica_count: torch.Tensor,
+        routing_table: torch.Tensor | None = None,
+        shared_routing_table: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build any missing routing tables on the host."""
+        if self._ta_routing_topology is None:
+            raise RuntimeError("TA-ELB routing topology is not initialized.")
+        nodes, subnodes = self._ta_routing_topology
+        if routing_table is None or shared_routing_table is None:
+            logical_to_physical_map = logical_to_physical_map.cpu()
+            logical_replica_count = logical_replica_count.cpu()
+        if routing_table is None:
+            routing_table = build_ta_expert_replica_routing_table(
+                logical_to_physical_map,
+                logical_replica_count,
+                self.local_expert_start // self.local_expert_count,
+                len(nodes),
+                self.local_expert_count,
+                nodes,
+                subnodes,
+            )
+        if shared_routing_table is None:
+            shared_routing_table = _eplb_ops.build_expert_replica_routing_table(
+                logical_to_physical_map, logical_replica_count, ep_rank=0
+            )
+        return routing_table, shared_routing_table
+
+    @staticmethod
+    def _publish_ta_routing_table(
+        table: torch.Tensor | None, new_table: torch.Tensor, device: torch.device
+    ) -> torch.Tensor:
+        if table is None or table.shape != new_table.shape or table.device != device:
+            table = torch.empty(new_table.shape, dtype=torch.int32, device=device)
+        table.copy_(new_table, non_blocking=True)
+        return table
+
+    def refresh_expert_replica_routing_table(
+        self,
+        precomputed_routing_table: torch.Tensor | None = None,
+        precomputed_shared_routing_table: torch.Tensor | None = None,
+    ) -> None:
         logical_to_physical_map = self.logical_to_physical_map
         logical_replica_count = self.logical_replica_count
         if logical_to_physical_map is None or logical_replica_count is None:
             raise RuntimeError("Cannot build the replica routing table before EPLB layer state is initialized.")
+
+        if self._ta_routing_topology is not None:
+            routing_table, shared_routing_table = self.build_ta_routing_tables(
+                logical_to_physical_map,
+                logical_replica_count,
+                precomputed_routing_table,
+                precomputed_shared_routing_table,
+            )
+            target_device = logical_to_physical_map.device
+            self.expert_replica_routing_table = self._publish_ta_routing_table(
+                self.expert_replica_routing_table, routing_table, target_device
+            )
+            self.shared_expert_replica_routing_table = self._publish_ta_routing_table(
+                self.shared_expert_replica_routing_table, shared_routing_table, target_device
+            )
+            return
 
         new_routing_table = _eplb_ops.build_expert_replica_routing_table(
             logical_to_physical_map,
@@ -122,6 +197,8 @@ class AscendEplbLayerState(_eplb_state.EplbLayerState):
 def refresh_model_routing_tables(
     model_state: Any,
     layer_idx: int | None = None,
+    precomputed_routing_table: torch.Tensor | None = None,
+    precomputed_shared_routing_table: torch.Tensor | None = None,
 ) -> None:
     """Refresh every routing table, or one table after an async commit."""
     layers = list(model_state.model.moe_layers)
@@ -129,7 +206,12 @@ def refresh_model_routing_tables(
     for _, layer in selected_layers:
         layer_state = layer.eplb_state
         if isinstance(layer_state, AscendEplbLayerState):
-            layer_state.refresh_expert_replica_routing_table()
+            if precomputed_routing_table is None and precomputed_shared_routing_table is None:
+                layer_state.refresh_expert_replica_routing_table()
+            else:
+                layer_state.refresh_expert_replica_routing_table(
+                    precomputed_routing_table, precomputed_shared_routing_table
+                )
 
 
 def _raise_if_async_worker_stopped(state: Any) -> None:
@@ -156,9 +238,11 @@ class AscendEplbState(_eplb_state.EplbState):
         parallel_config,
         device: torch.device,
         policy: AbstractEplbPolicy | None = None,
+        ta_elb_config: TaElbConfig | None = None,
     ) -> None:
         super().__init__(parallel_config, device)
         self._configured_policy = policy
+        self._ta_elb_config = ta_elb_config if ta_elb_config is not None else TaElbConfig()
         if policy is not None:
             self.policy = policy
         self._has_fresh_recorded_load = False
@@ -176,6 +260,25 @@ class AscendEplbState(_eplb_state.EplbState):
         """Whether the selected policy transforms temporal load samples."""
         return callable(getattr(getattr(self, "policy", None), "prepare_local_load_stats", None))
 
+    @property
+    def ta_elb_routing_enabled(self) -> bool:
+        return self._ta_elb_config.routing_enabled
+
+    def _configure_ta_model(self, model_state: Any) -> None:
+        rank_node_ids = self.get_rank_node_ids()
+        if isinstance(self.policy, TaDefaultEplbPolicy):
+            self.policy.set_rank_node_ids(rank_node_ids)
+        config = self._ta_elb_config
+        if not (config.placement_enabled or config.routing_enabled):
+            return
+        nodes, subnodes, _ = resolve_topology_hierarchy(
+            len(rank_node_ids), rank_node_ids, config.ranks_per_node, config.subnode_group_size
+        )
+        if config.routing_enabled:
+            for layer in model_state.model.moe_layers:
+                if isinstance(layer.eplb_state, AscendEplbLayerState):
+                    layer.eplb_state.configure_ta_routing(nodes, subnodes)
+
     def add_model(self, model, model_config) -> None:
         """Build the EP-aware layout and initialize custom load statistics."""
         if self._hixl_session is not None:
@@ -189,6 +292,13 @@ class AscendEplbState(_eplb_state.EplbState):
                 super().add_model(model, model_config)
         finally:
             EXPERT_MAPPING_EP_SIZE.reset(token)
+        if self._configured_policy is not None:
+            self.policy = self._configured_policy
+        if self._ta_elb_config.enabled:
+            model_state = self.model_states[model_config.compute_hash()]
+            self._configure_ta_model(model_state)
+            if self.ta_elb_routing_enabled:
+                refresh_model_routing_tables(model_state)
         if self.uses_custom_load_stats:
             self._initialize_load_stats_state(self.model_states[model_config.compute_hash()])
 
@@ -580,6 +690,7 @@ class AscendEplbState(_eplb_state.EplbState):
         expanded_physical_to_logical: torch.Tensor,
         num_valid_physical_experts: int | None = None,
         policy: AbstractEplbPolicy | None = None,
+        ta_elb_config: TaElbConfig | None = None,
     ) -> "AscendEplbState":
         from_mapping_kwargs: dict[str, Any] = {
             "model": model,
@@ -595,11 +706,14 @@ class AscendEplbState(_eplb_state.EplbState):
         with _configured_upstream_policy(parallel_config.eplb_config.policy, policy):
             state = super().from_mapping(**from_mapping_kwargs)
         state._configured_policy = policy
+        state._ta_elb_config = ta_elb_config if ta_elb_config is not None else TaElbConfig()
         if policy is not None:
             state.policy = policy
         if state.uses_custom_load_stats:
             for model_state in state.model_states.values():
                 state._initialize_load_stats_state(model_state)
         for model_state in state.model_states.values():
+            if state._ta_elb_config.enabled:
+                state._configure_ta_model(model_state)
             refresh_model_routing_tables(model_state)
         return state

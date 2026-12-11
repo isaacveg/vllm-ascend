@@ -11,7 +11,7 @@ from multiprocessing.connection import Connection
 
 import numpy as np
 
-from vllm_ascend.ascend_config import StairConfig
+from vllm_ascend.ascend_config import StairConfig, TaElbConfig
 
 _PLAN_FIELDS = (
     "rank_expert_ids",
@@ -47,17 +47,16 @@ def _decode_text(value: np.ndarray) -> str:
     return value.tobytes().decode("utf-8")
 
 
-def send_planner_request(connection: Connection, request: tuple) -> None:
+def send_planner_request(connection: Connection, request: tuple, ta_elb_config: dict | None = None) -> None:
     *array_values, config_values, sample_counts = request
     arrays = dict(zip(_REQUEST_FIELDS, map(np.asarray, array_values)))
-    arrays["metadata"] = _encode_text(
-        json.dumps(
-            {
-                "config": config_values,
-                "sample_counts": None if sample_counts is None else np.asarray(sample_counts).tolist(),
-            }
-        )
-    )
+    metadata = {
+        "config": config_values,
+        "sample_counts": None if sample_counts is None else np.asarray(sample_counts).tolist(),
+    }
+    if ta_elb_config is not None:
+        metadata["ta_elb_config"] = ta_elb_config
+    arrays["metadata"] = _encode_text(json.dumps(metadata))
     _send_arrays(
         connection,
         arrays,
@@ -72,6 +71,7 @@ def _receive_planner_request(connection: Connection) -> tuple:
         *(values[name] for name in _REQUEST_FIELDS),
         metadata["config"],
         None if sample_counts is None else np.asarray(sample_counts, dtype=np.int64),
+        *((metadata["ta_elb_config"],) if "ta_elb_config" in metadata else ()),
     )
 
 
@@ -112,7 +112,13 @@ def _serve(socket_fd: int) -> None:
                     rank_node_ids,
                     config_values,
                     sample_counts,
+                    *optional_config,
                 ) = request
+                topology = {}
+                if optional_config:
+                    ta_elb_config = TaElbConfig(**optional_config[0])
+                    if ta_elb_config.placement_enabled:
+                        topology["ta_elb_config"] = ta_elb_config
                 plan = StairEplbPolicy.plan_rebalance(
                     logical_load_values,
                     current_rank_expert_ids,
@@ -120,6 +126,7 @@ def _serve(socket_fd: int) -> None:
                     rank_node_ids,
                     StairConfig(**config_values),
                     sample_counts=sample_counts,
+                    **topology,
                 )
                 response: tuple[str | None, str | None, tuple | None] = (
                     None,

@@ -40,6 +40,7 @@ from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fused_moe.router.fused_moe_router import FusedMoERouter
 
 from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_forward_context import _EXTRA_CTX, MoECommType
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
 from vllm_ascend.ops.fused_moe.router.router_factory import create_ascend_fused_moe_router
 
@@ -77,6 +78,9 @@ def _ascend_apply_eplb_mapping(self, topk_ids: torch.Tensor) -> torch.Tensor:
         return topk_ids
     self._validate_eplb_state()
     expert_replica_routing_table = eplb_state.expert_replica_routing_table
+    shared_table = getattr(eplb_state, "shared_expert_replica_routing_table", None)
+    if shared_table is not None and _EXTRA_CTX.moe_comm_type == MoECommType.ALLGATHER:
+        expert_replica_routing_table = shared_table
     if expert_replica_routing_table is None:
         raise RuntimeError("Ascend EPLB expert replica routing table is not initialized.")
     return torch.ops.vllm.ascend_eplb_map_to_physical(

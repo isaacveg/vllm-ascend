@@ -53,6 +53,8 @@ class _AscendAsyncLayerResult:
     transfer_metadata: Any
     consumed_event: Any
     is_last_result: bool
+    new_routing_table: torch.Tensor | None = None
+    new_shared_routing_table: torch.Tensor | None = None
 
 
 class _DeferredConsumedEvent:
@@ -609,6 +611,9 @@ def _wrap_async_worker(original_worker):
                     model_state,
                     new_mapping,
                 )
+                routing_layers = (
+                    list(model_state.model.moe_layers) if getattr(state, "ta_elb_routing_enabled", False) else None
+                )
 
                 for index, layer_idx in enumerate(changed_layers):
                     flag = torch.tensor([int(model_state.rebalanced)], dtype=torch.int32, device="cpu")
@@ -616,6 +621,13 @@ def _wrap_async_worker(original_worker):
                     if int(flag.item()) != eplb_cpu_group.size():
                         model_state.rebalanced = False
                         break
+                    routing_table = shared_table = None
+                    if routing_layers is not None:
+                        routing_table, shared_table = routing_layers[layer_idx].eplb_state.build_ta_routing_tables(
+                            new_logical_map[layer_idx], new_replica_count[layer_idx]
+                        )
+                        routing_table = _pin_host_map(routing_table)
+                        shared_table = _pin_host_map(shared_table)
                     transfer_kwargs = {
                         "old_layer_indices": old_mapping[layer_idx],
                         "new_layer_indices": new_mapping[layer_idx],
@@ -639,6 +651,8 @@ def _wrap_async_worker(original_worker):
                         transfer_metadata=metadata,
                         consumed_event=consumed_event,
                         is_last_result=index == len(changed_layers) - 1,
+                        new_routing_table=routing_table,
+                        new_shared_routing_table=shared_table,
                     )
                     consumed_event.wait(stream=stream)
                     assert model_state.pending_result is None
@@ -791,7 +805,15 @@ def _wrap_move_to_workspace(original_move):
             else:
                 result = original_move(*bound.args, **bound.kwargs)
             if layer_idx is not None:
-                refresh_model_routing_tables(model_state, layer_idx)
+                if isinstance(pending_result, _AscendAsyncLayerResult) and pending_result.new_routing_table is not None:
+                    refresh_model_routing_tables(
+                        model_state,
+                        layer_idx,
+                        precomputed_routing_table=pending_result.new_routing_table,
+                        precomputed_shared_routing_table=pending_result.new_shared_routing_table,
+                    )
+                else:
+                    refresh_model_routing_tables(model_state, layer_idx)
                 if full_target is not None and hasattr(full_target, "predicted_mean_ratios"):
                     predicted_ratio = full_target.predicted_mean_ratios[layer_idx]
                     if np.isfinite(predicted_ratio):

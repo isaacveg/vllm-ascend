@@ -74,9 +74,8 @@ collection phase. The phase may collect all batches, prefill batches, or decode
 batches. A mixed batch containing prefill work is classified as prefill, and
 on disaggregated decode nodes prompt-tail recomputation is classified as
 decode. This decision is made once per batch rather than once per token or
-MoE layer. Phase filtering only applies to policies that consume custom load
-statistics (STAIR); with the upstream `default` policy the field is accepted
-but has no effect.
+MoE layer. Phase filtering applies with STAIR and with the `default` policy
+when TA-ELB is enabled.
 
 Each MoE layer then follows one routing path:
 
@@ -93,10 +92,11 @@ advances the upstream EPLB state machine and participates in its collectives in
 the same order, even when local batches belong to different phases.
 
 The lookup is a fixed-shape device tensor whose object identity remains stable.
-When placement changes, `AscendEplbLayerState` builds the new values and copies
-them into the existing tensor. Long-lived router instances and compiled call
-sites therefore keep a valid reference without reconstructing Python objects
-in the layer hot path.
+With TA-ELB routing enabled, the asynchronous worker prepares an updated
+rank-local table and a shared AllGather table on the CPU. After committing
+weights and mappings, `AscendEplbLayerState` copies the values into the existing
+device tensors before acknowledging the worker. Long-lived routers and
+compiled call sites keep their table references across placement changes.
 
 ## Rearrangement and weight views
 

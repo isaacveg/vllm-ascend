@@ -260,6 +260,50 @@ class StairConfig:
         return self
 
 
+@config(config=ConfigDict(frozen=True))
+class TaElbConfig:
+    """MRv2 topology-aware EPLB placement and routing, both opt-in.
+
+    ranks_per_node overrides topology domains for TA-ELB. STAIR migration
+    budgets still use the discovered physical nodes. subnode_group_size
+    optionally divides each TA-ELB node into equal-sized groups.
+    """
+
+    enabled: bool = False
+    enable_topology_placement: bool = True
+    enable_topology_routing: bool = True
+    ranks_per_node: int | None = None
+    subnode_group_size: int | None = None
+
+    @field_validator("enabled", "enable_topology_placement", "enable_topology_routing", mode="before")
+    @classmethod
+    def _validate_bool(cls, value: Any) -> bool:
+        if not isinstance(value, bool):
+            raise ValueError("TA-ELB switches must be booleans")
+        return value
+
+    @field_validator("ranks_per_node", "subnode_group_size", mode="before")
+    @classmethod
+    def _validate_group_size(cls, value: Any) -> int | None:
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+            raise ValueError("TA-ELB group sizes must be positive integers")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_topology(self):
+        if self.ranks_per_node and self.subnode_group_size and self.ranks_per_node % self.subnode_group_size:
+            raise ValueError("ta_elb_config.ranks_per_node must be divisible by subnode_group_size")
+        return self
+
+    @property
+    def placement_enabled(self) -> bool:
+        return self.enabled and self.enable_topology_placement
+
+    @property
+    def routing_enabled(self) -> bool:
+        return self.enabled and self.enable_topology_routing
+
+
 @config
 class AscendWarmupConfig:
     """Configuration for startup warmup that overlaps weight loading.
@@ -296,6 +340,7 @@ class EplbConfig:
     # as prefill.
     load_collection_phase: str = "all"
     stair_config: StairConfig = dataclasses.field(default_factory=StairConfig)
+    ta_elb_config: TaElbConfig = dataclasses.field(default_factory=TaElbConfig)
 
     @model_validator(mode="after")
     def _validate_config(self):
@@ -568,8 +613,9 @@ class AscendConfig:
     # FULL graphs wait on descriptor-specific external events at consumers.
     # Default to overlap on A5 only; explicit settings override this policy.
     multistream_engram_overlap: bool = dataclasses.field(
-        default_factory=lambda: get_current_hardware_profile().device_adaptor_family
-        == DeviceAdaptorFamily.FP8_OPTIMIZED
+        default_factory=lambda: (
+            get_current_hardware_profile().device_adaptor_family == DeviceAdaptorFamily.FP8_OPTIMIZED
+        )
     )
     enable_prefill_mc2: bool = False
     multistream_overlap_shared_expert: bool = False

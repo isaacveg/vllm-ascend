@@ -17,11 +17,18 @@ import torch
 from vllm.distributed import get_eplb_group
 from vllm.distributed.eplb.policy import AbstractEplbPolicy
 
-from vllm_ascend.ascend_config import StairConfig
+from vllm_ascend.ascend_config import StairConfig, TaElbConfig
 from vllm_ascend.distributed.eplb.policy import PreparedLoadStats
 from vllm_ascend.distributed.eplb.policy._stair_process import receive_planner_response, send_planner_request
+from vllm_ascend.distributed.eplb.policy.ta_elb import (
+    TA_PLACEMENT_TOLERANCE,
+    compute_expected_cross_domain_traffic,
+    resolve_topology_hierarchy,
+    topology_placement_gain,
+)
 
 _MEAN_RATIO_TIE_TOLERANCE = 1e-9
+_TRAFFIC_TIE_DECIMALS = 9
 _PLANNER_THREAD_ENV = {
     "OMP_NUM_THREADS": "1",
     "OPENBLAS_NUM_THREADS": "1",
@@ -100,8 +107,9 @@ _VARIANCE_ROUNDOFF_SAFETY_FACTOR = 8
 class StairEplbPolicy(AbstractEplbPolicy):
     """STAIR load statistics and placement planning."""
 
-    def __init__(self, config: StairConfig) -> None:
+    def __init__(self, config: StairConfig, ta_elb_config: TaElbConfig | None = None) -> None:
         self.config = config
+        self.ta_elb_config = ta_elb_config
         self._planner_process: subprocess.Popen[bytes] | None = None
         self._planner_connection: Connection | None = None
 
@@ -173,6 +181,9 @@ class StairEplbPolicy(AbstractEplbPolicy):
         connection = self._planner_connection
         if connection is None:
             raise RuntimeError("STAIR planner subprocess did not provide a socket")
+        topology = {}
+        if self.ta_elb_config is not None and self.ta_elb_config.placement_enabled:
+            topology["ta_elb_config"] = asdict(self.ta_elb_config)
         try:
             send_planner_request(
                 connection,
@@ -184,6 +195,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
                     asdict(config),
                     sample_counts,
                 ),
+                **topology,
             )
             remote_error_type, remote_error, plan_fields = receive_planner_response(connection)
         except (EOFError, OSError, TypeError, ValueError) as error:
@@ -888,6 +900,8 @@ class StairEplbPolicy(AbstractEplbPolicy):
         cross_node_transfer_limit: int,
         backtrack_limit: int,
         migration_feasibility_cache: dict[tuple[tuple[int, int], ...], bool] | None = None,
+        ta_node_ids: np.ndarray | None = None,
+        ta_subnode_ids: np.ndarray | None = None,
     ) -> PlacementPlan | None:
         """Place replicas with deterministic covariance-aware greedy LPT.
 
@@ -987,6 +1001,15 @@ class StairEplbPolicy(AbstractEplbPolicy):
         scaled_covariance = 2 * covariance / (replicas[:, None] * replicas[None, :])
         slot_ids = np.arange(slots_per_rank)
         per_replica_risks = cls.expert_risk(means, variances, z_score) / replicas
+        if ta_node_ids is not None:
+            node_sizes = np.bincount(ta_node_ids)
+            node_shares = node_sizes[ta_node_ids] / num_ranks
+            placed_node_counts = np.zeros((len(node_sizes), num_experts), dtype=np.int64)
+            base_waterline = float(np.sum(per_replica_risks * replicas) / num_ranks)
+            if ta_subnode_ids is not None:
+                subnode_sizes = np.bincount(ta_subnode_ids)
+                subnode_shares = subnode_sizes[ta_subnode_ids] / num_ranks
+                placed_subnode_counts = np.zeros((len(subnode_sizes), num_experts), dtype=np.int64)
         experts_by_descending_replica_risk = sorted(
             range(num_experts), key=lambda expert: (-per_replica_risks[expert], expert)
         )
@@ -998,6 +1021,10 @@ class StairEplbPolicy(AbstractEplbPolicy):
 
         def undo_placement(rank_id: int, slot: int, previous_state: tuple[float, float, float]) -> None:
             expert = placement[rank_id, slot]
+            if ta_node_ids is not None:
+                placed_node_counts[ta_node_ids[rank_id], expert] -= 1
+                if ta_subnode_ids is not None:
+                    placed_subnode_counts[ta_subnode_ids[rank_id], expert] -= 1
             if not current_has_expert[rank_id, expert]:
                 assert incoming_demands.pop() == (rank_id, expert)
                 incoming_counts[rank_id] -= 1
@@ -1038,7 +1065,7 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 updated_variances = np.maximum(updated_variances, 0.0)
                 updated_means = rank_means[rank_ids] + means[expert] / replicas[expert]
                 updated_risks = updated_means + z_score * np.sqrt(updated_variances)
-                rank_choices = sorted(
+                rank_choices = [
                     (
                         float(risk),
                         int(rank_id),
@@ -1049,7 +1076,42 @@ class StairEplbPolicy(AbstractEplbPolicy):
                     for risk, rank_id, updated_mean, updated_variance, updated_scale in zip(
                         updated_risks, rank_ids, updated_means, updated_variances, updated_scales
                     )
-                )
+                ]
+                if ta_node_ids is None:
+                    rank_choices.sort()
+                else:
+                    current_max_risk = float(np.max(rank_means + z_score * np.sqrt(np.maximum(rank_variances, 0.0))))
+                    slack_ceiling = max(base_waterline, current_max_risk)
+                    node_counts = placed_node_counts[ta_node_ids, expert]
+                    node_gains = np.round(topology_placement_gain(node_shares, node_counts, replicas[expert]), 12)
+                    subnode_counts = subnode_gains = None
+                    if ta_subnode_ids is not None:
+                        subnode_counts = placed_subnode_counts[ta_subnode_ids, expert]
+                        subnode_gains = np.round(
+                            topology_placement_gain(subnode_shares, subnode_counts, replicas[expert]), 12
+                        )
+
+                    def topology_key(
+                        choice: _RankChoice,
+                        ceiling=slack_ceiling,
+                        node_gains=node_gains,
+                        node_counts=node_counts,
+                        subnode_gains=subnode_gains,
+                        subnode_counts=subnode_counts,
+                    ) -> tuple:
+                        risk, rank_id, *_ = choice
+                        excess = 0.0 if risk <= ceiling + TA_PLACEMENT_TOLERANCE else risk - ceiling
+                        return (
+                            excess,
+                            -node_gains[rank_id],
+                            -subnode_gains[rank_id] if subnode_gains is not None else 0.0,
+                            node_counts[rank_id],
+                            subnode_counts[rank_id] if subnode_counts is not None else 0,
+                            risk,
+                            rank_id,
+                        )
+
+                    rank_choices.sort(key=topology_key)
                 decisions.append(_PlacementDecision(rank_choices))
 
             decision = decisions[replica_index]
@@ -1060,6 +1122,10 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 slot = rank_sizes[rank_id]
                 previous_state = rank_means[rank_id], rank_variances[rank_id], rank_variance_scales[rank_id]
                 placement[rank_id, slot] = expert
+                if ta_node_ids is not None:
+                    placed_node_counts[ta_node_ids[rank_id], expert] += 1
+                    if ta_subnode_ids is not None:
+                        placed_subnode_counts[ta_subnode_ids[rank_id], expert] += 1
                 placed_has_expert[rank_id, expert] = True
                 rank_sizes[rank_id] += 1
                 rank_means[rank_id] = updated_mean
@@ -1133,14 +1199,18 @@ class StairEplbPolicy(AbstractEplbPolicy):
         current_rank_expert_ids: np.ndarray,
         rank_node_ids: np.ndarray,
         config: StairConfig,
+        *,
+        ta_node_ids: np.ndarray | None = None,
+        ta_subnode_ids: np.ndarray | None = None,
     ) -> LayerPlan | None:
         """Return the best mean- and p95-non-regressing placement for one layer.
 
         Candidates may not regress mean or p95 imbalance. The lowest predicted
         mean ratio wins; ratios within the internal absolute tolerance are tied.
-        Ties minimize cross-node migrations, same-node remote migrations,
-        target expert IDs, source rank IDs, then source slot IDs. Return ``None``
-        when no candidate is accepted or the winner keeps the current placement.
+        Topology-aware ties minimize node and subnode traffic first. Ties then
+        minimize cross-node migrations, same-node remote migrations, target
+        expert IDs, source rank IDs, and source slot IDs. Return ``None`` when
+        no candidate improves the placement.
         """
         current_placement = np.asarray(current_rank_expert_ids)
         current_imbalance = cls.placement_imbalance(load_samples, sample_counts, current_placement)
@@ -1163,7 +1233,9 @@ class StairEplbPolicy(AbstractEplbPolicy):
             budget_radius=config.replica_search_radius,
             beam_size=config.replica_search_beam_size,
         )
-        for replicas in replica_candidates:
+
+        def evaluate(replicas: np.ndarray, *, use_topology: bool = False) -> None:
+            topology = {"ta_node_ids": ta_node_ids, "ta_subnode_ids": ta_subnode_ids} if use_topology else {}
             placement = cls.lpt_placement(
                 means,
                 variances,
@@ -1177,15 +1249,16 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 cross_node_transfer_limit=config.cross_node_transfer_limit,
                 backtrack_limit=config.placement_search_backtrack_limit,
                 migration_feasibility_cache=migration_feasibility_cache,
+                **topology,
             )
             if placement is None:
-                continue
+                return
             predicted_imbalance = cls.placement_imbalance(load_samples, sample_counts, placement.rank_expert_ids)
             if (
                 predicted_imbalance.mean_ratio > current_imbalance.mean_ratio
                 or predicted_imbalance.p95_ratio > current_imbalance.p95_ratio
             ):
-                continue
+                return
 
             dst_rank_ids = np.arange(num_ranks)[:, None]
             remote = placement.source_rank_ids != dst_rank_ids
@@ -1200,8 +1273,40 @@ class StairEplbPolicy(AbstractEplbPolicy):
                 tuple(placement.source_rank_ids.ravel()),
                 tuple(placement.source_slot_ids.ravel()),
             )
+            if ta_node_ids is not None:
+                tie_key = (*cross_traffic(placement.rank_expert_ids), *tie_key)
             candidate_plan = LayerPlan(placement, predicted_imbalance)
             scored_candidates.append((predicted_imbalance.mean_ratio, tie_key, candidate_plan))
+
+        def cross_traffic(placement: np.ndarray) -> tuple[float, float]:
+            node_traffic = compute_expected_cross_domain_traffic(placement, ta_node_ids, means)
+            subnode_traffic = (
+                compute_expected_cross_domain_traffic(placement, ta_subnode_ids, means)
+                if ta_subnode_ids is not None
+                else 0.0
+            )
+            return round(node_traffic, _TRAFFIC_TIE_DECIMALS), round(subnode_traffic, _TRAFFIC_TIE_DECIMALS)
+
+        unchecked_baseline = []
+        for index, replicas in enumerate(replica_candidates):
+            if ta_node_ids is None:
+                evaluate(replicas)
+                continue
+            accepted_before = len(scored_candidates)
+            evaluate(replicas, use_topology=True)
+            if index == 0 or len(scored_candidates) == accepted_before:
+                evaluate(replicas)
+            else:
+                unchecked_baseline.append(replicas)
+
+        # Replica candidates are ordered by expert risk. A later base layout
+        # can still beat an accepted topology layout on mean rank imbalance.
+        balanced_ratio = 1.0 + _MEAN_RATIO_TIE_TOLERANCE
+        if unchecked_baseline and min(candidate[0] for candidate in scored_candidates) > balanced_ratio:
+            for replicas in unchecked_baseline:
+                evaluate(replicas)
+                if scored_candidates[-1][0] <= balanced_ratio:
+                    break
 
         if not scored_candidates:
             return None
@@ -1214,6 +1319,12 @@ class StairEplbPolicy(AbstractEplbPolicy):
         _, _, selected_plan = min(tied_candidates, key=lambda candidate: candidate[1])
         if np.array_equal(selected_plan.placement.rank_expert_ids, current_placement):
             return None
+        if (
+            ta_node_ids is not None
+            and current_imbalance.mean_ratio - selected_plan.predicted_imbalance.mean_ratio <= _MEAN_RATIO_TIE_TOLERANCE
+            and cross_traffic(selected_plan.placement.rank_expert_ids) >= cross_traffic(current_placement)
+        ):
+            return None
         return selected_plan
 
     @classmethod
@@ -1225,6 +1336,8 @@ class StairEplbPolicy(AbstractEplbPolicy):
         rank_node_ids: np.ndarray,
         config: StairConfig,
         sample_counts: np.ndarray | None = None,
+        *,
+        ta_elb_config: TaElbConfig | None = None,
     ) -> StairPlan:
         """Plan every eligible layer from raw samples or pre-binned sums.
 
@@ -1271,6 +1384,12 @@ class StairEplbPolicy(AbstractEplbPolicy):
             or np.any(node_ids < 0)
         ):
             raise ValueError("rank_node_ids must contain one non-negative integer per rank")
+        topology = {}
+        if ta_elb_config is not None and ta_elb_config.placement_enabled:
+            ta_node_ids, ta_subnode_ids, _ = resolve_topology_hierarchy(
+                current.shape[1], node_ids, ta_elb_config.ranks_per_node, ta_elb_config.subnode_group_size
+            )
+            topology = {"ta_node_ids": ta_node_ids, "ta_subnode_ids": ta_subnode_ids}
         rank_expert_ids = current.copy()
         source_rank_ids = np.broadcast_to(np.arange(current.shape[1])[None, :, None], current.shape).copy()
         source_slot_ids = np.broadcast_to(np.arange(current.shape[2])[None, None, :], current.shape).copy()
@@ -1301,7 +1420,9 @@ class StairEplbPolicy(AbstractEplbPolicy):
             layer_priority_keys.append((-gated_imbalance.mean_ratio, -relative_deterioration, layer_id))
 
         for _, _, layer_id in sorted(layer_priority_keys):
-            layer_plan = cls.plan_layer(load_bins[:, layer_id], bin_sample_counts, current[layer_id], node_ids, config)
+            layer_plan = cls.plan_layer(
+                load_bins[:, layer_id], bin_sample_counts, current[layer_id], node_ids, config, **topology
+            )
             if layer_plan is None:
                 continue
             rank_expert_ids[layer_id] = layer_plan.placement.rank_expert_ids

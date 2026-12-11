@@ -37,7 +37,7 @@ The two paths use different switches and configuration schemas:
 | | Model Runner V2 | Model Runner V1 |
 | --- | --- | --- |
 | Enable | `--enable-eplb` with `VLLM_USE_V2_MODEL_RUNNER=1` | `eplb_config.dynamic_eplb: true` plus `export DYNAMIC_EPLB="true"` |
-| Configuration surface | Upstream `--eplb-config.*` plus `additional_config.eplb_config` (`load_collection_phase`, `stair_config`) | `additional_config.eplb_config` only |
+| Configuration surface | Upstream `--eplb-config.*` plus `additional_config.eplb_config` (`load_collection_phase`, `stair_config`, `ta_elb_config`) | `additional_config.eplb_config` only |
 | Policies | `stair` (the Ascend default), `default` (the upstream algorithm) | `eplb_policy_type` 0–3 |
 | Movement | Asynchronous only; HIXL by default, Gloo CPU staging as fallback | Layer-by-layer D2D transfers on the forward thread; the placement plan is computed in a per-rank EPLB subprocess |
 
@@ -165,8 +165,8 @@ above deviate from them, and when to do the same:
 
 These fields may also be passed together as JSON through `--eplb-config`.
 They must not be placed in `--additional-config` for MRv2: the only MRv2 EPLB
-fields under `additional_config.eplb_config` are `load_collection_phase` and
-`stair_config`; any other field is rejected at startup.
+fields under `additional_config.eplb_config` are `load_collection_phase`,
+`stair_config`, and `ta_elb_config`.
 
 Ascend extends the upstream `policy` field without adding a second selector.
 For example, use `--eplb-config.policy default` to run the upstream policy;
@@ -200,9 +200,8 @@ falling back mid-flight, because ranks may disagree on transfer progress.
 
 `load_collection_phase` is an MRv2 EPLB field under
 `additional_config.eplb_config`. It controls which batch phases contribute to
-the load window when the STAIR policy is active; it has no effect with
-`--eplb-config.policy default`, and it does not disable routing or MoE
-computation for non-matching batches.
+the load window with STAIR and with the `default` policy when TA-ELB is
+enabled. Routing and MoE computation still run for every batch.
 
 | Value | Behavior | Typical use |
 | --- | --- | --- |
@@ -231,6 +230,30 @@ vllm serve Qwen/Qwen3-30B-A3B \
   --enable-expert-parallel \
   --enable-eplb \
   --additional-config '{"eplb_config":{"load_collection_phase":"prefill"}}'
+```
+
+#### MRv2 Topology-Aware Expert Load Balancing
+
+TA-ELB is off by default. Enable it with `--enable-eplb` and
+`additional_config.eplb_config.ta_elb_config.enabled`. It works with the
+`default` and `stair` policies.
+
+| Field | Default | Behavior |
+| --- | --- | --- |
+| `enabled` | `false` | Enable TA-ELB. |
+| `enable_topology_placement` | `true` | Prefer spreading replicas across nodes and optional subnode groups within the placement algorithm's load or risk constraints. |
+| `enable_topology_routing` | `true` | Prefer nearer replicas while targeting equal expected load per replica. AllGather uses one shared routing table across EP ranks. |
+| `ranks_per_node` | Physical node discovery | Override the TA-ELB node size with a positive integer that divides the EP group size. STAIR migration limits still use physical nodes. |
+| `subnode_group_size` | Unset | Optionally partition ranks within each TA-ELB node into contiguous groups in the node's rank order. The group size must divide each node's rank count. |
+
+The following command enables placement and routing and treats consecutive pairs
+of ranks within each physical node as subnode groups.
+
+```bash
+vllm serve Qwen/Qwen3-30B-A3B \
+  --enable-expert-parallel \
+  --enable-eplb \
+  --additional-config '{"eplb_config":{"ta_elb_config":{"enabled":true,"subnode_group_size":2}}}'
 ```
 
 #### MRv2 Constraints
